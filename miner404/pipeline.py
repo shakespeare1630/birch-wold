@@ -20,7 +20,6 @@ from openai.types.responses import Response, ResponseInputParam
 from openai.types.responses.response_create_params import ResponseCreateParamsBase
 from witness_client import ExchangePending, RenderOptions, RenderRejected, RenderUnavailable, WitnessError
 
-from . import match as photo_match
 from . import patch, prompts
 from .powfix import fix_unary_pow
 from .budget import CREDIT_LIMIT, PRICING, SAFETY, Budget, worst_case
@@ -32,6 +31,8 @@ ASTRA = "gpt-6-astra"
 SELECT_EFFORT = "medium"
 GATE_EFFORT = "high"  # the step gate's effort
 GATE_MAX_OUTPUT = 16384
+GATE_RESERVE_OUTPUT = 4096  # output tokens the budget holds per gate ask (replies stay under 2k); the request still sends GATE_MAX_OUTPUT
+GATE_ANGLES = ("slightly left of the front", "slightly right of the front")
 GENERATE_MAX_OUTPUT = 32768
 SELECT_MAX_OUTPUT = 8192
 GARBAGE_PENALTY = 2.0
@@ -55,14 +56,9 @@ TEXT_READ_ID = 9985  # the text read-out before the drafts
 TEXT_CHECK_ID = 9984  # a second, independent text read; only items both reads agree on are passed on
 CHECK_ID = 9950
 CRITIQUE_ID = 9400
-# soft and organic objects (upholstery, fabric, fur, foliage, fruit, cream): many such words in the draft critique mark the prompt
-SOFT_WORDS = re.compile(r"\b(upholster\w*|velvet\w*|fabric\w*|cushion\w*|tuft\w*|leather\w*|pillow\w*|plush\w*|fur\b|furry|fuzz\w*|fluff\w*"
-                        r"|bristle\w*|fleece|felt\b|wool\w*|knit\w*|leaf|leaves|foliage|rosette|petal\w*|succulent\w*|stem\b|soil\b"
-                        r"|berr(?:y|ies)|strawberr\w*|blueberr\w*|fruit\w*|cream\w*|frosting|mousse|cake|sponge\w*)")
-SOFT_MIN = 20
 JUDGE_DRAW = 0.7
-GATE_MATCH_W = 1.0  # weight of the pixel photo-match lift in the gate (penalty points per match unit)
-GATE_T = 0.0  # with a photo-match, the child stays if gap + GATE_MATCH_W * lift >= -GATE_T
+EXTRA_WHOLE_FROM = 10  # the extra last round repeats the plan's round-11 step (a whole Sol rewrite)
+END_RESERVE_FREE_FROM = 9  # round index from which the planner no longer holds the (never-run) final select's reserve
 CHECK_SEVERITY = 5
 
 FRONT_JUDGE = RenderOptions(thetas=(30, 330, 0, 0), phis=(0, 0, 15, -30), img_size=1024, gap=0, bg_color="ffffff",
@@ -520,7 +516,6 @@ class Candidate:
     fixes: list[str] = field(default_factory=list)
     notes: str = ""
     shots: list[bytes] = field(default_factory=list)
-    gate_match: float | None = None  # pixel photo-match of the four judge views
 
 
 @dataclass
@@ -557,7 +552,6 @@ class StagePlan:
     merge_others: int = 2
     merge_rounds: int = 1
     render_cap: int = 0
-    merge_stack: bool = False  # the draft merge in two draws and a merge of the two (merged_stack)
 
 
 @dataclass
@@ -570,6 +564,7 @@ class Call:
     max_output_tokens: int
     text: dict[str, Any] | None = None
     estimate: float = 0.0
+    reserve_output: int = 0  # > 0: the budget holds this many output tokens instead of max_output_tokens (the request is unchanged)
 
 
 def extract_source(text: str) -> str | None:
@@ -627,10 +622,6 @@ class Pipeline:
         self.renderer = PatientRenderer(renderer)
         self.budget = Budget()
         self.target = {"type": "input_image", "image_url": png_data_url(image), "detail": "high"}
-        try:
-            self._gate_photo = photo_match.photo_appearance(image)  # the photo's appearance, for the gate only (no calls)
-        except Exception:
-            self._gate_photo = None
         self.digest = hashlib.sha256(image).hexdigest()
         self.best_so_far: str | None = None
         self.wrapper = WRAPPER
@@ -640,7 +631,6 @@ class Pipeline:
         self.patch_ratios: list[float] = []
         self.end_reserve = 0.0
         self.gate_notes = ""
-        self.soft = False
         self.plan = StagePlan(drafts=(), steps=())
         self.salt = 0
 
@@ -694,12 +684,7 @@ class Pipeline:
             notes = {entry["label"]: entry for entry in critique["candidates"] if entry.get("label") in by}
             base = critique["base"] if critique.get("base") in by else labels[drafts.index(picked)]
         except (ValueError, TypeError, KeyError, AttributeError):
-            return self.drafts_kept(pool, drafts, self.plan)[0] if self.plan.draft_keep == 1 else picked
-        if not offset:
-            try:
-                self.soft = len(SOFT_WORDS.findall(reply.output_text.lower())) >= SOFT_MIN
-            except Exception:  # noqa: BLE001  the count reads the reply only; on any failure the history stays on
-                self.soft = False
+            return picked
         others = sorted((label for label in labels if label != base),
                         key=lambda label: -len(notes.get(label, {}).get("strengths", [])))[:self.plan.merge_others]
         notes.update(self.draft_notes_each(pool, by, [base, *others], offset))
@@ -718,49 +703,8 @@ class Pipeline:
                       {"type": "input_text", "text": f"{role} MODULE (candidate {label}) GRID:"}, image(by[label].sides)]
         call = Call(CRITIQUE_ID + 10 + offset, model, self.instructions,
                     [{"type": "input_text", "text": text}, self.target, *self.closeup, *views], effort, cap)
-        if self.plan.merge_stack and not offset:
-            return self.merged_stack(pool, call, by[base])
         merged = self.modules(pool, [call], ["dm" if not offset else f"dm{offset // 20 + 1}"])[0]
-        return merged if merged is not None else by[base]
-
-    def merged_stack(self, pool: ThreadPoolExecutor, call: Call, picked: Candidate) -> Candidate:
-        """Stack2: the draft merge in two independent draws; a Sol-high critique of the two merges and one merge of them,
-        shown their code, notes and renders. Falls back to one draw, then to the pick."""
-        twin = Call(CRITIQUE_ID + 15, call.model, call.instructions, list(call.content), call.effort, call.max_output_tokens)
-        a, b = self.modules(pool, [call, twin], ["dm", "dmb"])
-        if a is None or b is None:
-            return a or b or picked
-        pair = {"A": a, "B": b}
-        image = lambda shot: {"type": "input_image", "image_url": data_url(shot), "detail": "high"}
-        content: list[dict[str, Any]] = [{"type": "input_text", "text": "TARGET:"}, self.target, *self.closeup]
-        for label, d in pair.items():
-            content += [{"type": "input_text", "text": f"CANDIDATE {label} FRONT VIEWS:"}, image(d.front),
-                        {"type": "input_text", "text": f"CANDIDATE {label} GRID:"}, image(d.sides)]
-        content.append({"type": "input_text", "text": prompts.CRITIQUE_USER})
-        reply = self.run_stage(pool, [Call(CRITIQUE_ID + 40, SOL, prompts.CRITIQUE_SYSTEM, content, "high", 16384,
-                                           text=prompts.critique_schema(list(pair)))])[0]
-        try:
-            critique = json.loads(reply.output_text) if reply is not None else None
-            notes = {entry["label"]: entry for entry in critique["candidates"] if entry.get("label") in pair}
-            base = critique["base"] if critique.get("base") in pair else "A"
-        except (ValueError, TypeError, KeyError, AttributeError):
-            return a
-        other = "B" if base == "A" else "A"
-
-        def block(label: str, role: str) -> str:
-            note = notes.get(label, {})
-            return (f"{role} MODULE (candidate {label})\nStrengths: " + "; ".join(note.get("strengths", [])) + "\nWeaknesses: "
-                    + "; ".join(note.get("weaknesses", [])) + f"\n```javascript\n{pair[label].raw}\n```")
-
-        shown: list[dict[str, Any]] = []
-        for label, role in ((base, "BASE"), (other, "OTHER")):
-            shown += [{"type": "input_text", "text": f"{role} MODULE (candidate {label}) FRONT VIEWS:"}, image(pair[label].front),
-                      {"type": "input_text", "text": f"{role} MODULE (candidate {label}) GRID:"}, image(pair[label].sides)]
-        text = prompts.MERGE_PICK + "\n\n" + block(base, "BASE") + "\n\n" + block(other, "OTHER")
-        final = Call(CRITIQUE_ID + 50, call.model, self.instructions,
-                     [{"type": "input_text", "text": text}, self.target, *self.closeup, *shown], call.effort, call.max_output_tokens)
-        merged = self.modules(pool, [final], ["dms"])[0]
-        return merged if merged is not None else pair[base]
+        return merged if merged is not None else picked
 
     def fit_rest(self, base: list[Step], index: int, module: Candidate) -> list[Step]:
         rest = list(base[index:])
@@ -824,18 +768,32 @@ class Pipeline:
                 continue
         return found
 
-    def judge_pick(self, pool: ThreadPoolExecutor, parent: Candidate, child: Candidate, request_id: int, index: int = 0) -> bool:
-        if len(parent.shots) < 4 or len(child.shots) < 4:
-            return False
+    def gate_calls(self, request_id: int, asks: tuple[tuple[bytes, bytes, str, bool], ...]) -> list[Call]:
+        """A gate's asks, one per (model 1 render, model 2 render, angle, parent first)."""
         image = lambda b: {"type": "input_image", "image_url": data_url(b), "detail": "high"}
-        asks = ((parent.shots[0], child.shots[0], "slightly left of the front", True),
-                (child.shots[3], parent.shots[3], "the front, from slightly above", False))  # the judge's above view, not right
-        calls = [Call(request_id + offset, SOL, prompts.JUDGE_SYSTEM, [
+        return [Call(request_id + offset, SOL, prompts.JUDGE_SYSTEM, [
             {"type": "input_text", "text": "Reference image (target object):"}, self.target,
             {"type": "input_text", "text": "3D model 1:"}, image(first),
             {"type": "input_text", "text": "3D model 2:"}, image(second),
             {"type": "input_text", "text": prompts.JUDGE_USER.format(angle_desc=angle)}], GATE_EFFORT, GATE_MAX_OUTPUT,
-            text=prompts.judge_schema()) for offset, (first, second, angle, _) in enumerate(asks)]
+            text=prompts.judge_schema(), reserve_output=GATE_RESERVE_OUTPUT) for offset, (first, second, angle, _) in enumerate(asks)]
+
+    def gate_reserve(self) -> list[float]:
+        """What the budget holds for the two asks of one gate (their size does not depend on the renders)."""
+        return [self.worst(call) for call in self.gate_calls(0, tuple((b"", b"", angle, True) for angle in GATE_ANGLES))]
+
+    def judge_pick(self, pool: ThreadPoolExecutor, parent: Candidate, child: Candidate, request_id: int, index: int = 0) -> bool:
+        if len(parent.shots) < 2 or len(child.shots) < 2:
+            return False
+        asks = ((parent.shots[0], child.shots[0], GATE_ANGLES[0], True),
+                (child.shots[1], parent.shots[1], GATE_ANGLES[1], False))
+        calls = self.gate_calls(request_id, asks)
+        # both asks or neither, as one ask never keeps a child: both must fit at what the budget holds for them and, at their
+        # full output cap, within the hard per-prompt limits, so asks that write more than was held still stay under them
+        if not (self.budget.allows([self.worst(call) for call in calls])
+                and self.budget.allows_hard([self.worst(call, call.max_output_tokens) for call in calls])):
+            self.gate_notes = ""
+            return False
         gaps = []
         notes = []
         for (_, _, angle, parent_first), reply in zip(asks, self.run_stage(pool, calls), strict=True):
@@ -846,42 +804,26 @@ class Pipeline:
                 continue
             gaps.append(one - two if parent_first else two - one)
             notes.append((f"from {angle}", parent_first, str(answer.get("issues", ""))))
-        if not gaps:
-            kept = False
-        elif self._gate_photo is None:
-            kept = sum(gaps) / len(gaps) >= -JUDGE_DRAW  # no photo-match available: the plain rule
-        else:
-            lift = self._gate_match(child) - self._gate_match(parent)  # the free pixel photo-match score, no calls
-            kept = sum(gaps) / len(gaps) + GATE_MATCH_W * lift >= -GATE_T
+        kept = len(gaps) == len(asks) and sum(gaps) / len(gaps) >= -JUDGE_DRAW  # a child is kept only on two answered asks
         self.gate_notes = gate_notes(notes, kept)
         return kept
 
-    def _gate_match(self, candidate: Candidate) -> float:
-        """Mean pixel photo-match of the candidate's four judge views (0 when unavailable)."""
-        if self._gate_photo is None or len(candidate.shots) < 4:
-            return 0.0
-        if candidate.gate_match is None:
-            tiles = [Image.open(io.BytesIO(b)).convert("RGB") for b in candidate.shots[:4]]
-            w, h = tiles[0].size
-            sheet = Image.new("RGB", (2 * w, 2 * h), "white")
-            for k, t in enumerate(tiles):
-                sheet.paste(t, ((k % 2) * w, (k // 2) * h))
-            buffer = io.BytesIO()
-            sheet.save(buffer, "PNG")
-            candidate.gate_match = photo_match.grid_score(buffer.getvalue(), self._gate_photo)
-        return candidate.gate_match
-
-    def fits(self, call: Call) -> bool:
+    def worst(self, call: Call, output: int = 0) -> float:
+        """The call's worst-case credits as the budget holds them, or at `output` output tokens when given."""
         text_chars = len(call.instructions) + sum(len(c.get("text", "")) for c in call.content)
         images = sum(1 for c in call.content if c["type"] == "input_image")
-        return self.budget.allows([worst_case(call.model, text_chars, images, call.max_output_tokens)])
+        return worst_case(call.model, text_chars, images, output or call.reserve_output or call.max_output_tokens)
+
+    def fits(self, call: Call, held: list[float] | None = None, asks: list[float] | None = None) -> bool:
+        """Whether the call fits next to `held` (calls already admitted for the same stage), with room kept for `asks`
+        (the gate asks that will judge its module)."""
+        asks = asks or []
+        return self.budget.allows([*(held or []), self.worst(call)], keep_calls=len(asks), keep_credits=sum(asks))
 
     def run_stage(self, pool: ThreadPoolExecutor, calls: list[Call]) -> list[Response | None]:
         admitted: list[Call | None] = []
         for call in calls:
-            text_chars = len(call.instructions) + sum(len(c.get("text", "")) for c in call.content)
-            images = sum(1 for c in call.content if c["type"] == "input_image")
-            call.estimate = worst_case(call.model, text_chars, images, call.max_output_tokens)
+            call.estimate = self.worst(call)
             admitted.append(call if self.budget.reserve(call.estimate) else None)
         futures = [pool.submit(self._dispatch, call) if call is not None else None for call in admitted]
         return [future.result() if future is not None else None for future in futures]
@@ -913,8 +855,8 @@ class Pipeline:
             if not any(sign in str(error).lower() for sign in CREDENTIAL_SIGNS):
                 raise
             raise CallFailed(f"call {call.request_id}: {error}") from error
-        finally:
-            self.budget.settle(call.estimate, call.model, usage)
+        finally:  # a call held below its output cap is charged at that cap when its reply carries no usage
+            self.budget.settle(call.estimate, call.model, usage, self.worst(call, call.max_output_tokens) if call.reserve_output else None)
 
     def _create(self, request_id: int, params: dict[str, Any]) -> Response:
         waits = iter(OVERLOAD_WAITS)
@@ -960,11 +902,13 @@ class Pipeline:
         except RenderRejected as rejection:
             return source, rejection.detail_json
         candidate = Candidate(name, source, view_sheet(views), grid, raw, views)
-        candidate.shots = judge_shots(front)  # all four judge views: the gate asks on left and above, the photo-match uses all
+        candidate.shots = judge_shots(front)[:2]
         return candidate
 
     def modules(self, pool: ThreadPoolExecutor, calls: list[Call], names: list[str],
-                bases: dict[int, str] | None = None) -> list[Candidate | None]:
+                bases: dict[int, str] | None = None, asks: list[float] | None = None) -> list[Candidate | None]:
+        """`asks`: what the budget holds for the gate asks that judge each module; a repair is then sent only with room
+        left for both asks of every module still to be judged, its own included."""
         results: list[Candidate | None] = [None] * len(calls)
         rejected: list[tuple[int, str, str]] = []
         for index, reply in enumerate(self.run_stage(pool, calls)):
@@ -990,6 +934,14 @@ class Pipeline:
                 {"type": "input_text", "text": prompts.REPAIR.format(errors=errors, source=raw)}])
             for index, raw, errors in rejected
         ]
+        if asks is not None:
+            held = [cost for result in results if result is not None for cost in asks]
+            sent = []
+            for item, repair in zip(rejected, repairs, strict=True):
+                if self.fits(repair, held, asks):
+                    held += [self.worst(repair), *asks]
+                    sent.append((item, repair))
+            rejected, repairs = [item for item, _ in sent], [repair for _, repair in sent]
         for (index, _, _), reply in zip(rejected, self.run_stage(pool, repairs), strict=True):
             raw = extract_source(reply.output_text) if reply is not None else None
             if raw is not None:
@@ -1128,10 +1080,7 @@ class Pipeline:
                 return fallback_module(self.image)
             self.best_so_far = survivors[0].source
             drafts = survivors
-            if plan.draft_keep == 1 and len(drafts) > 1:
-                survivors = [drafts[0]]  # the critique picks the merge base; the select is only run if the critique fails
-            else:
-                survivors = self.drafts_kept(pool, survivors, plan)
+            survivors = self.drafts_kept(pool, survivors, plan)
             survivors = [self.merged_pick(pool, drafts, survivors[0]), *survivors[1:]]
             for round_index in range(1, plan.merge_rounds):
                 merged = survivors[0]
@@ -1139,6 +1088,11 @@ class Pipeline:
             self.best_so_far = survivors[0].source
             steps = list(routed)
             survivors = self.run_steps(pool, survivors, routed, steps, 0, len(steps))
+            if EXTRA_WHOLE_FROM < len(routed):  # one more whole round after the plan, paid from what the plan left unspent
+                extra = routed[EXTRA_WHOLE_FROM]
+                routed.append(extra)
+                steps.append(extra)
+                survivors = self.run_steps(pool, survivors, routed, steps, len(steps) - 1, len(steps))
             winner = self.select(pool, survivors, set(), 1, FINAL_SELECT_ID)[0]
             winner = self.unstretched(pool, winner)  # no non-uniform scale on the whole object in what is shipped
             self.best_so_far = winner.source
@@ -1152,6 +1106,8 @@ class Pipeline:
         for index in range(start, stop):
             if self.renderer.over(CHAIN_ROOM):
                 break
+            if index >= END_RESERVE_FREE_FROM and plan.draft_keep <= 1:
+                self.end_reserve = 0.0  # the final select never runs with one survivor: from round 10 its reserve goes to the rounds
             if index:
                 steps[index:] = self.fit_rest(list(routed), index, survivors[0])
             step = steps[index]
@@ -1207,20 +1163,25 @@ class Pipeline:
         select_id = SELECT_ID + 10 * (index + 1)
         calls, names, owners = [], [], []
         bases: dict[int, str] = {}
+        asks = self.gate_reserve()
+        held: list[float] = []  # the rewrites this round has admitted, each with its two asks
         for position, parent in enumerate(survivors):
             focus = step.focus[position % len(step.focus)] if step.focus else ""
             for number, (model, effort) in enumerate(step.rewrites):
                 request_id = REWRITE_BASE * (index + 1) + 10 * position + number
-                extra = (self.gate_notes if "gate" in step.info else "") + step.nudge + ("" if self.soft else round_history(self.history))  # round history, off on soft prompts
+                extra = (self.gate_notes if "gate" in step.info else "") + step.nudge  # notes, then the step's own line
                 call = self.rewrite_call(request_id, model, effort, parent, focus, extra, step.patch)
-                if step.fallback and not self.fits(call):
+                if step.fallback and not self.fits(call, held, asks):
                     call = self.rewrite_call(request_id, *step.fallback, parent, focus, extra, step.patch)
+                if not self.fits(call, held, asks):
+                    continue  # a rewrite is sent only with room left for both asks of the gate that judges it
+                held += [self.worst(call), *asks]
                 if step.patch:
                     bases[len(calls)] = parent.raw
                 calls.append(call)
                 names.append(f"r{index}.{position}.{number}")
                 owners.append(position)
-        children = self.modules(pool, calls, names, bases if step.patch else None)
+        children = self.modules(pool, calls, names, bases if step.patch else None, asks)
         for owner, child in zip(owners, children, strict=True):
             if child is not None:
                 child.parent = survivors[owner]
@@ -1283,18 +1244,6 @@ def judge_shots(front: bytes) -> list[bytes]:
         image.crop((x, y, x + width // 2, y + height // 2)).save(buffer, "PNG")
         shots.append(buffer.getvalue())
     return shots
-
-
-def round_history(history: list[tuple[int, str, bool]], last: int = 4) -> str:
-    """The last rounds' own explanations and whether the judge kept them, so a rejected change is not repeated."""
-    lines = []
-    for index, notes, kept in history[-last:]:
-        text = " ".join(str(notes or "").split())[:280] or "(no explanation)"
-        lines.append(f"- round {index + 1}: {text} -> {'KEPT by the judge' if kept else 'REJECTED by the judge (the module went back to the version before it)'}")
-    if not lines:
-        return ""
-    return ("\n\nEarlier rounds, most recent last:\n" + "\n".join(lines)
-            + "\nDo not repeat a rejected change the same way; if that part still needs work, change it another way.")
 
 
 def gate_notes(asks: list[tuple[str, bool, str]], kept_child: bool) -> str:
